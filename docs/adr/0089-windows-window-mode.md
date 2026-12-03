@@ -1,7 +1,8 @@
 # ADR-0089: Windows window mode for capture
 
 Date: 2026-10-08
-Status: Accepted; Windows implementation and OBS capture verified
+Status: Accepted; Windows implementation and OBS capture verified. ADR-0101
+adds pet-window enumeration and keeps window-mode frames live while covered.
 
 ## Context
 

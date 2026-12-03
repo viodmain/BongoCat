@@ -4,6 +4,7 @@
 use super::*;
 use crate::windows::window::window_is_above;
 use bongocat_runtime::OverlaySettings;
+use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
 
 #[test]
 fn window_mode_uses_model_client_size_when_switching_from_saved_pet_geometry() {
@@ -138,6 +139,41 @@ fn overlay_window_owns_its_taskbar_button_at_creation() {
     )
     .expect("create overlay window without a taskbar button");
     assert!(!hidden.taskbar_icon_is_visible());
+}
+
+/// Pet mode has to stay an ordinary window for capture tools, but must not add
+/// a taskbar button. Ownership is what provides the second half without the
+/// `WS_EX_TOOLWINDOW` filter that hides the window from capture enumeration.
+#[test]
+fn pet_mode_window_is_owned_and_not_a_tool_window() {
+    let canvas = CanvasInfo {
+        width: 2048.0,
+        height: 2048.0,
+        origin_x: 1024.0,
+        origin_y: 1024.0,
+        pixels_per_unit: 1024.0,
+    };
+    let window = OverlayWindow::create(OverlaySessionOptions::default(), canvas, None, None, None)
+        .expect("create the pet window");
+    let owner = window.owner.expect("pet mode has a hidden owner");
+    // SAFETY: the test owns both HWNDs on their creation thread and only reads
+    // the model window's style and owner.
+    unsafe {
+        assert_eq!(GetWindow(window.hwnd, GW_OWNER), owner);
+        let style = GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE);
+        assert_eq!(style & WS_EX_TOOLWINDOW.0 as isize, 0);
+        assert_eq!(style & WS_EX_APPWINDOW.0 as isize, 0);
+    }
+    assert!(!window.taskbar_icon_is_visible());
+
+    window
+        .set_taskbar_icon_visible(true)
+        .expect("show the pet window's taskbar button");
+    assert!(window.taskbar_icon_is_visible());
+    window
+        .set_taskbar_icon_visible(false)
+        .expect("hide the pet window's taskbar button");
+    assert!(!window.taskbar_icon_is_visible());
 }
 
 /// Toggling the taskbar button in place must survive a model switch, which

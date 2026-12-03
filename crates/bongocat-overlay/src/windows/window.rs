@@ -8,29 +8,58 @@
 use super::*;
 
 pub(crate) const WINDOW_CLASS: windows::core::PCWSTR = w!("BongoCatProductOverlayWindow");
+const OWNER_WINDOW_CLASS: windows::core::PCWSTR = w!("BongoCatProductOverlayOwnerWindow");
 
 /// The taskbar half of the model window's extended style.
 ///
-/// A tool window owns no taskbar button and `WS_EX_APPWINDOW` forces one, so
-/// exactly one of the two is set at a time. Only the model window is toggled
-/// this way: the settings window keeps the taskbar button GPUI gives it,
-// because a framed window that loses `WS_EX_APPWINDOW` also loses its icon and
-/// its minimize and maximize buttons to the tool window's short caption.
+/// `WS_EX_APPWINDOW` forces a taskbar button. Pet mode has no taskbar button
+/// because it is owned by a hidden window, not because it is a tool window:
+/// capture tools filter out `WS_EX_TOOLWINDOW`, and the model window has to
+/// stay enumerable for them. Only the model window is toggled this way; the
+/// settings window keeps the taskbar button GPUI gives it.
 pub(crate) const fn taskbar_ex_style(visible: bool) -> WINDOW_EX_STYLE {
     if visible {
         WS_EX_APPWINDOW
     } else {
-        WS_EX_TOOLWINDOW
+        WINDOW_EX_STYLE(0)
     }
 }
 
 pub(crate) struct OverlayWindow {
     pub(crate) hwnd: HWND,
+    /// Hidden top-level window that owns the pet-mode model window. Ownership
+    /// keeps the model window off the taskbar and out of Alt-Tab without the
+    /// `WS_EX_TOOLWINDOW` filter that hides it from capture tools.
+    pub(crate) owner: Option<HWND>,
     pub(crate) owner_thread: ThreadId,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) _state: Box<OverlayWindowState>,
     pub(crate) _not_send_or_sync: std::marker::PhantomData<Rc<()>>,
+}
+
+/// Create the hidden top-level window that owns the pet-mode model window.
+///
+/// An owned window is kept off the taskbar and out of Alt-Tab without the
+/// `WS_EX_TOOLWINDOW` style, so capture tools that enumerate ordinary windows
+/// can still see the model. The owner is never shown and has no state.
+unsafe fn create_owner_window(instance: HINSTANCE) -> WindowsResult<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            OWNER_WINDOW_CLASS,
+            w!("BongoCat"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    }
 }
 
 pub(crate) struct OverlayWindowState {
@@ -110,6 +139,26 @@ impl OverlayWindow {
                 return Err(error);
             }
         }
+        let owner = if options.window_mode {
+            None
+        } else {
+            let owner_class = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: OWNER_WINDOW_CLASS,
+                ..Default::default()
+            };
+            if unsafe { RegisterClassW(&owner_class) } == 0 {
+                let error = Error::from_thread();
+                if error.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                    return Err(error);
+                }
+            }
+            // A hidden owner keeps pet mode off the taskbar without
+            // `WS_EX_TOOLWINDOW`, which capture tools filter out. Window mode
+            // is already an ordinary taskbar window and needs no owner.
+            Some(unsafe { create_owner_window(instance)? })
+        };
         let mut extended = if options.window_mode {
             WS_EX_APPWINDOW
         } else {
@@ -143,7 +192,7 @@ impl OverlayWindow {
             sizing,
             drag: None,
         });
-        let hwnd = unsafe {
+        let hwnd = match unsafe {
             CreateWindowExW(
                 extended,
                 WINDOW_CLASS,
@@ -157,14 +206,23 @@ impl OverlayWindow {
                 initial_y,
                 logical_width as i32,
                 logical_height as i32,
-                None,
+                owner,
                 None,
                 Some(instance),
                 Some((&mut *state as *mut OverlayWindowState).cast()),
             )
-        }?;
+        } {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                if let Some(owner) = owner {
+                    let _ = unsafe { DestroyWindow(owner) };
+                }
+                return Err(error);
+            }
+        };
         let mut window = Self {
             hwnd,
+            owner,
             owner_thread: thread::current().id(),
             width: logical_width,
             height: logical_height,
@@ -474,13 +532,11 @@ impl OverlayWindow {
         // and the position call refreshes the cached non-client state without
         // moving, resizing or restacking the window.
         unsafe {
-            let taskbar_style = taskbar_ex_style(visible).0 as isize;
+            let taskbar_bits = WS_EX_APPWINDOW.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
             let current = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let next = if visible {
-                (current | taskbar_style) & !WS_EX_TOOLWINDOW.0 as isize
-            } else {
-                (current | taskbar_style) & !WS_EX_APPWINDOW.0 as isize
-            };
+            // Replace the taskbar pair as a unit: a pet window must never fall
+            // back to `WS_EX_TOOLWINDOW`, which capture tools filter out.
+            let next = (current & !taskbar_bits) | taskbar_ex_style(visible).0 as isize;
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next);
             SetWindowPos(
                 self.hwnd,
@@ -611,6 +667,12 @@ impl Drop for OverlayWindow {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = DestroyWindow(self.hwnd);
+            // Destroying the model first and the owner last avoids briefly
+            // turning the model into an unowned top-level window, which could
+            // flash a taskbar button during shutdown or a model switch.
+            if let Some(owner) = self.owner.take() {
+                let _ = DestroyWindow(owner);
+            }
         }
     }
 }

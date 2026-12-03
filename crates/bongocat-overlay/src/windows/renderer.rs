@@ -388,15 +388,26 @@ impl Renderer {
         self.assert_owner_thread();
         // SAFETY: every interface belongs to this renderer and current thread;
         // all bound buffers/textures outlive the synchronous immediate context.
-        unsafe { self.draw_inner(verify, false) }
-            .map(|_| ())
-            .map_err(|error| {
-                if error.code() == DXGI_STATUS_OCCLUDED {
-                    OverlayError::temporary_presentation_unavailable("DXGI swap chain is occluded")
+        match unsafe { self.draw_inner(verify, false) } {
+            Ok(_) => Ok(()),
+            Err(error) if error.code() == DXGI_STATUS_OCCLUDED => {
+                if self.window_background_color.is_some() {
+                    // Window mode is the product's capture target. A fullscreen
+                    // app covering it makes the blt swap chain report
+                    // DXGI_STATUS_OCCLUDED, but the window is still what a
+                    // capture tool reads: stopping the frame loop here freezes
+                    // the captured cat until the covering window goes away.
+                    // Keep drawing and presenting; the status only says the
+                    // desktop cannot show this frame.
+                    Ok(())
                 } else {
-                    windows_error("draw D3D11 model")(error)
+                    Err(OverlayError::temporary_presentation_unavailable(
+                        "DXGI swap chain is occluded",
+                    ))
                 }
-            })
+            }
+            Err(error) => Err(windows_error("draw D3D11 model")(error)),
+        }
     }
 
     /// Draw one frame and read it back as cover pixels, without presenting it.

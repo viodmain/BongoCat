@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 🐛 Bug Fixes
+
+- Fixed the Windows model window not appearing in OBS, Bilibili Live and other capture tools, and window-mode capture freezing while a fullscreen game covered it.
+
 ## 2.4.1 - 2026-10-28
 
 ### 🎨 Interface
